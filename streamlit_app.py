@@ -8,6 +8,10 @@ import time
 import math
 from datetime import datetime
 from PIL import Image
+from typing import Dict
+
+# YOLOv8-Pose integration
+from yolo_pose import process_frame_with_yolo
 
 # Initialize MediaPipe
 mp_pose = mp.solutions.pose
@@ -219,6 +223,12 @@ def main():
     # Sidebar for options
     st.sidebar.header("Options")
     
+    # Choose detection engine and input source
+    engine = st.sidebar.selectbox(
+        "Detection engine:",
+        ["MediaPipe Pose", "YOLOv8-Pose (Ultralytics)"]
+    )
+
     # Choose input source
     input_source = st.sidebar.selectbox(
         "Choose input source:",
@@ -263,7 +273,10 @@ def main():
                 status_placeholder = st.empty()
                 all_alerts = []
             
-            # Process video frame by frame - process every frame for better gesture detection
+            # Per-run YOLO state
+            yolo_state: Dict = {}
+
+            # Process video frame by frame
             # Display throttling to improve playback smoothness
             display_every_n = 2  # update UI every N processed frames
             frame_idx = 0
@@ -290,7 +303,12 @@ def main():
                     scale = target_width / frame.shape[1]
                     frame = cv2.resize(frame, (int(frame.shape[1]*scale), int(frame.shape[0]*scale)))
 
-                processed_frame, alerts = process_frame(frame)
+                if engine == "YOLOv8-Pose (Ultralytics)":
+                    processed_frame, alerts, yolo_state = process_frame_with_yolo(
+                        frame, yolo_state, source_mode, video_fps
+                    )
+                else:
+                    processed_frame, alerts = process_frame(frame)
                 
                 # Convert to RGB for Streamlit
                 processed_frame_rgb = cv2.cvtColor(processed_frame, cv2.COLOR_BGR2RGB)
@@ -334,6 +352,7 @@ def main():
             horizontal_start_time = None
             falling_suspected_time = None
             fall_alert_cooldown_until = 0.0
+            yolo_state: Dict = {}
             
             # Create columns for layout
             col1, col2 = st.columns([2, 1])
@@ -365,7 +384,12 @@ def main():
                 if frame.shape[1] > target_width:
                     scale = target_width / frame.shape[1]
                     frame = cv2.resize(frame, (int(frame.shape[1]*scale), int(frame.shape[0]*scale)))
-                processed_frame, alerts = process_frame(frame)
+                if engine == "YOLOv8-Pose (Ultralytics)":
+                    processed_frame, alerts, yolo_state = process_frame_with_yolo(
+                        frame, yolo_state, source_mode, video_fps
+                    )
+                else:
+                    processed_frame, alerts = process_frame(frame)
                 
                 # Convert to RGB for Streamlit
                 processed_frame_rgb = cv2.cvtColor(processed_frame, cv2.COLOR_BGR2RGB)
@@ -413,7 +437,13 @@ def main():
             
             with col2:
                 st.subheader("Processed Image")
-                processed_frame, alerts = process_frame(image_bgr)
+                if engine == "YOLOv8-Pose (Ultralytics)":
+                    # Single image: treat as video with fps=25 for consistent timing logic
+                    processed_frame, alerts, _ = process_frame_with_yolo(
+                        image_bgr, {}, "video", 25.0
+                    )
+                else:
+                    processed_frame, alerts = process_frame(image_bgr)
                 processed_frame_rgb = cv2.cvtColor(processed_frame, cv2.COLOR_BGR2RGB)
                 st.image(processed_frame_rgb, use_column_width=True)
             
@@ -429,11 +459,9 @@ def main():
     st.sidebar.markdown("---")
     st.sidebar.subheader("📋 Detection Features")
     st.sidebar.markdown("""
-    - **Fall Detection**: Detects rapid descent and horizontal posture to infer potential falls
-    - **Help Alert (Cross-Hands x2)**: Raise both arms crossed above the head twice within 5 seconds:
-        - Perform cross-hands once
-        - Return to neutral
-        - Perform cross-hands again within 5 seconds to trigger HELP ALERT
+    - **Fall Detection**: Rapid descent + horizontal posture
+    - **Help Alert (Cross-Hands x2)**: Cross arms above head twice within 5 seconds
+    - **Engine**: Choose MediaPipe Pose or YOLOv8-Pose (Ultralytics)
     """)
     
     st.sidebar.markdown("---")
