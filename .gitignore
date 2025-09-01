@@ -1,0 +1,103 @@
+###########################
+# Python build artifacts  #
+###########################
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+*.pyo
+.Python
+
+###########################
+# Virtual environments    #
+###########################
+.venv/
+venv/
+ENV/
+env/
+.env
+.env.*
+*.env
+
+###########################
+# Packaging/dist          #
+###########################
+build/
+dist/
+*.egg-info/
+.eggs/
+*.egg
+pip-wheel-metadata/
+
+###########################
+# Databases               #
+###########################
+db.sqlite3
+*.db
+*.sqlite
+*.sqlite3
+
+###########################
+# Testing/coverage caches #
+###########################
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.cache/
+
+###########################
+# Type checkers/linters   #
+###########################
+.mypy_cache/
+.pytype/
+.pyre/
+.ruff_cache/
+
+###########################
+# Jupyter                 #
+###########################
+.ipynb_checkpoints/
+
+###########################
+# Streamlit               #
+###########################
+# Keep config.toml, ignore secrets
+.streamlit/secrets.toml
+.streamlit/**/secrets.toml
+
+###########################
+# Logs & temp             #
+###########################
+logs/
+*.log
+tmp/
+temp/
+*.tmp
+
+###########################
+# IDE/editor              #
+###########################
+.vscode/
+.idea/
+*.code-workspace
+
+###########################
+# OS files                #
+###########################
+.DS_Store
+Thumbs.db
+desktop.ini
+
+###########################
+# Frontend (if generated) #
+###########################
+frontend/*
+
+###########################
+# Project local notes     #
+###########################
+*.local
+.python-version
