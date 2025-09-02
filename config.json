@@ -1,0 +1,9 @@
+{
+    "audio_monitor": {
+        "enabled": true,
+        "access_key": "VJGavlTZY4d/xh991i8TBkKsWurL+RtnXfDGfls0nArvH89yfIMMpQ==",
+        "keywords": ["porcupine", "bumblebee"],
+        "sensitivity": 0.7,
+        "alert_cooldown": 3.0
+    }
+}

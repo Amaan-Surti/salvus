@@ -6,12 +6,20 @@ import tempfile
 import os
 import time
 import math
+import json
 from datetime import datetime
 from PIL import Image
 from typing import Dict
 
 # YOLOv8-Pose integration
 from yolo_pose import process_frame_with_yolo
+
+# Audio monitoring integration
+try:
+    from integrated_monitor import IntegratedMonitor
+    _INTEGRATED_MONITOR_AVAILABLE = True
+except ImportError:
+    _INTEGRATED_MONITOR_AVAILABLE = False
 
 # Initialize MediaPipe
 mp_pose = mp.solutions.pose
@@ -213,12 +221,32 @@ def process_frame(image):
 
     return image_bgr, alerts
 
+def load_config():
+    """Load configuration from config.json file."""
+    try:
+        with open('config.json', 'r') as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        # Return default config if file not found or invalid
+        return {
+            "audio_monitor": {
+                "enabled": False,
+                "access_key": "YOUR_ACCESS_KEY_HERE",
+                "keywords": ["help", "emergency"],
+                "sensitivity": 0.7,
+                "alert_cooldown": 3.0
+            }
+        }
+
 def main():
     global gesture_detected_once, first_gesture_timestamp, last_gesture_state
     global prev_hip_y, prev_time, horizontal_start_time, falling_suspected_time, fall_alert_cooldown_until
     global source_mode, video_fps
     st.title("🛡 Intelligent Campus Safety Monitoring")
-    st.markdown("### MediaPipe Detection Test")
+    st.markdown("### Smart Monitoring System")
+    
+    # Load configuration
+    config = load_config()
     
     # Sidebar for options
     st.sidebar.header("Options")
@@ -228,6 +256,36 @@ def main():
         "Detection engine:",
         ["MediaPipe Pose", "YOLOv8-Pose (Ultralytics)"]
     )
+    
+    # Audio monitoring options
+    audio_enabled = st.sidebar.checkbox(
+        "Enable Audio Keyword Detection", 
+        value=config['audio_monitor']['enabled'],
+        help="Detect spoken keywords like 'help' or 'emergency'"
+    )
+    
+    if audio_enabled and not _INTEGRATED_MONITOR_AVAILABLE:
+        st.sidebar.warning("⚠️ Audio monitoring requires pvporcupine and pyaudio. Install with:\n```\npip install pvporcupine pyaudio\n```")
+        
+    if audio_enabled and _INTEGRATED_MONITOR_AVAILABLE:
+        with st.sidebar.expander("Audio Detection Settings"):
+            access_key = st.text_input(
+                "Picovoice Access Key",
+                value=config['audio_monitor']['access_key'],
+                type="password"
+            )
+            keywords = st.multiselect(
+                "Keywords to detect",
+                options=["porcupine", "bumblebee", "blueberry", "computer", "jarvis", "hey google", "ok google", "alexa", "hey siri", "americano", "terminator", "grapefruit", "grasshopper", "picovoice", "pico clock", "hey barista"],
+                default=config['audio_monitor']['keywords']
+            )
+            sensitivity = st.slider(
+                "Detection Sensitivity",
+                min_value=0.0,
+                max_value=1.0,
+                value=config['audio_monitor']['sensitivity'],
+                step=0.1
+            )
 
     # Choose input source
     input_source = st.sidebar.selectbox(
@@ -273,8 +331,28 @@ def main():
                 status_placeholder = st.empty()
                 all_alerts = []
             
-            # Per-run YOLO state
+            # Initialize monitoring systems
             yolo_state: Dict = {}
+            integrated_monitor = None
+            
+            # Set up integrated monitoring if audio is enabled
+            if audio_enabled and _INTEGRATED_MONITOR_AVAILABLE:
+                try:
+                    integrated_monitor = IntegratedMonitor(
+                        access_key=access_key,
+                        keywords=keywords,
+                        sensitivity=sensitivity,
+                        enable_audio=True,
+                        enable_video=False  # We'll handle video processing separately
+                    )
+                    # Start audio monitoring with error handling
+                    if integrated_monitor.start():
+                        st.sidebar.success("🎤 Audio monitoring active")
+                    else:
+                        st.sidebar.warning("⚠️ Audio monitoring initialization failed. Check your microphone connection.")
+                except Exception as e:
+                    st.sidebar.error(f"⚠️ Error starting audio monitor: {str(e)}")
+                    integrated_monitor = None
 
             # Process video frame by frame
             # Display throttling to improve playback smoothness
@@ -303,12 +381,19 @@ def main():
                     scale = target_width / frame.shape[1]
                     frame = cv2.resize(frame, (int(frame.shape[1]*scale), int(frame.shape[0]*scale)))
 
+                # Process with appropriate engine
                 if engine == "YOLOv8-Pose (Ultralytics)":
                     processed_frame, alerts, yolo_state = process_frame_with_yolo(
                         frame, yolo_state, source_mode, video_fps
                     )
                 else:
                     processed_frame, alerts = process_frame(frame)
+                
+                # Get audio alerts if integrated monitor is running
+                if integrated_monitor and integrated_monitor.running:
+                    audio_alerts = integrated_monitor.audio_monitor.get_alerts()
+                    if audio_alerts:
+                        alerts.extend([f"AUDIO ALERT! '{alert}'" for alert in audio_alerts])
                 
                 # Convert to RGB for Streamlit
                 processed_frame_rgb = cv2.cvtColor(processed_frame, cv2.COLOR_BGR2RGB)
@@ -327,9 +412,14 @@ def main():
                     alert_placeholder.warning(alert_text)
                 frame_idx += 1
             
+            # Clean up resources
             cap.release()
             os.unlink(tfile.name)  # Clean up temp file
             
+            # Stop audio monitoring if active
+            if integrated_monitor:
+                integrated_monitor.stop()
+                
             if all_alerts:
                 st.success(f"✅ Processing completed! Total alerts detected: {len(all_alerts)}")
             else:
@@ -353,6 +443,26 @@ def main():
             falling_suspected_time = None
             fall_alert_cooldown_until = 0.0
             yolo_state: Dict = {}
+            
+            # Initialize integrated monitoring for webcam
+            integrated_monitor = None
+            if audio_enabled and _INTEGRATED_MONITOR_AVAILABLE:
+                try:
+                    integrated_monitor = IntegratedMonitor(
+                        access_key=access_key,
+                        keywords=keywords,
+                        sensitivity=sensitivity,
+                        enable_audio=True,
+                        enable_video=False  # We'll handle video separately
+                    )
+                    # Start with exception handling
+                    if integrated_monitor.start():
+                        st.sidebar.success("🎤 Audio monitoring active")
+                    else:
+                        st.sidebar.warning("⚠️ Audio monitoring initialization failed. Check your microphone connection.")
+                except Exception as e:
+                    st.sidebar.error(f"⚠️ Error starting audio monitor: {str(e)}")
+                    integrated_monitor = None
             
             # Create columns for layout
             col1, col2 = st.columns([2, 1])
@@ -384,12 +494,25 @@ def main():
                 if frame.shape[1] > target_width:
                     scale = target_width / frame.shape[1]
                     frame = cv2.resize(frame, (int(frame.shape[1]*scale), int(frame.shape[0]*scale)))
+                
+                # Process with appropriate engine
                 if engine == "YOLOv8-Pose (Ultralytics)":
                     processed_frame, alerts, yolo_state = process_frame_with_yolo(
                         frame, yolo_state, source_mode, video_fps
                     )
                 else:
                     processed_frame, alerts = process_frame(frame)
+                    
+                # Get audio alerts if integrated monitor is running
+                if integrated_monitor and integrated_monitor.running:
+                    audio_alerts = integrated_monitor.audio_monitor.get_alerts()
+                    if audio_alerts:
+                        # Add audio alerts and display them on frame
+                        for alert in audio_alerts:
+                            alert_text = f"AUDIO ALERT! '{alert}'"
+                            alerts.append(alert_text)
+                            cv2.putText(processed_frame, alert_text, (50, 130), 
+                                       cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 2)
                 
                 # Convert to RGB for Streamlit
                 processed_frame_rgb = cv2.cvtColor(processed_frame, cv2.COLOR_BGR2RGB)
@@ -411,7 +534,13 @@ def main():
                     if stop_button:
                         break
             
+            # Clean up resources
             cap.release()
+            
+            # Stop audio monitoring if active
+            if integrated_monitor:
+                integrated_monitor.stop()
+                st.sidebar.info("Audio monitoring stopped")
     
     elif input_source == "Upload Image":
         st.subheader("🖼 Image Processing")
@@ -461,6 +590,7 @@ def main():
     st.sidebar.markdown("""
     - **Fall Detection**: Rapid descent + horizontal posture
     - **Help Alert (Cross-Hands x2)**: Cross arms above head twice within 5 seconds
+    - **Audio Keywords**: Detect spoken keywords like "help" or "emergency"
     - **Engine**: Choose MediaPipe Pose or YOLOv8-Pose (Ultralytics)
     """)
     
