@@ -1,5 +1,7 @@
 import time
 from typing import Dict, Tuple, List, Optional
+import math
+import collections
 
 import cv2
 import numpy as np
@@ -143,6 +145,13 @@ def process_frame_with_yolo(frame: np.ndarray,
     vis = _landmark_visibility_from_conf(res, best_idx)
     if vis is None:
         vis = np.ones((17,), dtype=np.float32)
+    
+    # Check keypoint confidence - skip if poor detection
+    key_kpts_conf = min(vis[KPT['l_hip']], vis[KPT['r_hip']], vis[KPT['l_sh']], vis[KPT['r_sh']])
+    if key_kpts_conf < 0.25:  # Skip frames with poor hip/shoulder detection
+        cv2.putText(annotated, "Low confidence keypoints", (10, annotated.shape[0]-20), 
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,165,255), 2)
+        return annotated, alerts, state
 
     # Compute centers
     l_sh = kpts_norm[KPT['l_sh']]
@@ -153,17 +162,33 @@ def process_frame_with_yolo(frame: np.ndarray,
     sh_cy = (l_sh[1] + r_sh[1]) / 2.0
     hip_cx = (l_hip[0] + r_hip[0]) / 2.0
     hip_cy = (l_hip[1] + r_hip[1]) / 2.0
-
+    
+    # Initialize history tracking in state if not present
+    state.setdefault('hip_y_history', collections.deque(maxlen=15))
+    state.setdefault('angle_history', collections.deque(maxlen=15))
+    state.setdefault('sh_cy_history', collections.deque(maxlen=15))
+    
     # Orientation
     dx = hip_cx - sh_cx
     dy = hip_cy - sh_cy
     angle_with_vertical_deg = abs(np.degrees(np.arctan2(abs(dx), abs(dy) + 1e-6)))
     is_horizontal = angle_with_vertical_deg > 45.0
+    
+    # Update history
+    state['hip_y_history'].append(hip_cy)
+    state['angle_history'].append(angle_with_vertical_deg)
+    state['sh_cy_history'].append(sh_cy)
+    
+    # Calculate deltas over multiple frames for smoother detection
+    hip_y_history = state['hip_y_history']
+    angle_history = state['angle_history']
+    sh_cy_history = state['sh_cy_history']
 
     # Vertical speed
     vertical_speed = 0.0
     prev_hip_y = state.get('prev_hip_y')
     prev_time = state.get('prev_time')
+    
     if prev_hip_y is not None:
         if source_mode == 'video' and video_fps and video_fps > 0:
             dt = 1.0 / float(video_fps)
@@ -173,32 +198,108 @@ def process_frame_with_yolo(frame: np.ndarray,
     state['prev_hip_y'] = hip_cy
     if source_mode != 'video':
         state['prev_time'] = now
-
-    # Fall detection
-    falling_suspected_time = state.get('falling_suspected_time')
-    horizontal_start_time = state.get('horizontal_start_time')
+    
+    # Calculate multi-frame metrics if we have enough history
+    multi_frame_metrics = {}
+    if len(hip_y_history) > 5:
+        # Calculate hip movement over last 5 frames
+        multi_frame_metrics['hip_y_delta_5f'] = hip_cy - hip_y_history[-5]
+        # Calculate average angle over last 3 frames
+        multi_frame_metrics['avg_angle_3f'] = sum(list(angle_history)[-3:]) / 3.0
+        # Calculate sustained horizontal (multiple frames with large angle)
+        multi_frame_metrics['sustained_horizontal'] = sum(1 for a in list(angle_history)[-5:] if a > 40.0) >= 3
+    
+    # Enhanced Fall detection with multiple detection paths
     fall_alert_cooldown_until = state.get('fall_alert_cooldown_until', 0.0)
-
-    if vertical_speed > 0.9 or (falling_suspected_time is None and prev_hip_y is not None and hip_cy - sh_cy > 0.35):
-        if falling_suspected_time is None:
-            falling_suspected_time = now
-    if is_horizontal:
-        if horizontal_start_time is None:
-            horizontal_start_time = now
-    else:
-        horizontal_start_time = None
-
-    if (falling_suspected_time is not None and (now - falling_suspected_time) <= 1.5 and
-        horizontal_start_time is not None and (now - horizontal_start_time) >= 0.5 and
-        now >= fall_alert_cooldown_until):
-        alerts.append("FALL ALERT!")
-        cv2.putText(annotated, "FALL ALERT!", (50, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 0, 255), 3)
-        fall_alert_cooldown_until = now + 3.0
-        falling_suspected_time = None
-        horizontal_start_time = None
-
-    state['falling_suspected_time'] = falling_suspected_time
-    state['horizontal_start_time'] = horizontal_start_time
+    
+    # Initialize or update fall state machine
+    state.setdefault('fall_suspected', False)
+    state.setdefault('fall_start_time', 0)
+    state.setdefault('fall_max_angle', 0)
+    state.setdefault('fall_detection_path', None)
+    
+    # DETECTION PATH 1: Rapid vertical movement + horizontal position
+    path1_triggered = (vertical_speed > 0.6 and angle_with_vertical_deg > 35.0)
+    
+    # DETECTION PATH 2: Multi-frame significant hip drop + sustained angle
+    path2_triggered = False
+    if multi_frame_metrics:
+        path2_triggered = (multi_frame_metrics['hip_y_delta_5f'] > 0.12 and 
+                          multi_frame_metrics['sustained_horizontal'])
+    
+    # DETECTION PATH 3: End position - person low in frame with horizontal orientation
+    path3_triggered = (hip_cy > 0.7 and angle_with_vertical_deg > 40.0)
+    
+    # DETECTION PATH 4: Sharp angle change from vertical to horizontal
+    path4_triggered = False
+    if len(angle_history) > 5:
+        angle_change = angle_with_vertical_deg - angle_history[-5]
+        path4_triggered = angle_change > 25.0 and angle_with_vertical_deg > 30.0
+    
+    # Combined fall trigger criteria
+    fall_candidate = path1_triggered or path2_triggered or path3_triggered or path4_triggered
+    
+    # Update fall state machine
+    if fall_candidate and not state['fall_suspected'] and now >= fall_alert_cooldown_until:
+        state['fall_suspected'] = True
+        state['fall_start_time'] = now
+        state['fall_max_angle'] = angle_with_vertical_deg
+        
+        # Record which path triggered the detection
+        if path1_triggered:
+            state['fall_detection_path'] = "PATH1:RapidDrop"
+        elif path2_triggered:
+            state['fall_detection_path'] = "PATH2:MultiFrameDrop"
+        elif path3_triggered:
+            state['fall_detection_path'] = "PATH3:LowPosition"
+        elif path4_triggered:
+            state['fall_detection_path'] = "PATH4:AngleChange"
+    
+    # Update max angle during suspicion period
+    if state['fall_suspected']:
+        state['fall_max_angle'] = max(state['fall_max_angle'], angle_with_vertical_deg)
+        
+        # Calculate time in suspected state
+        suspicion_time = now - state['fall_start_time']
+        
+        # Fall confirmation criteria:
+        # 1. Sufficient time in suspicion state
+        # 2. Maximum angle exceeded threshold
+        # 3. Not in cooldown period
+        fall_confirmed = (suspicion_time > 0.25 and 
+                         state['fall_max_angle'] > 40.0 and 
+                         now >= fall_alert_cooldown_until)
+        
+        # Add visual indicators during suspicion
+        cv2.putText(annotated, "FALL SUSPECTED", (10, 50), 
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 165, 255), 2)
+        cv2.putText(annotated, f"Path: {state['fall_detection_path']}", (10, 70), 
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 165, 255), 1)
+        cv2.putText(annotated, f"Time: {suspicion_time:.2f}s", (10, 90), 
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 165, 255), 1)
+        cv2.putText(annotated, f"MaxAngle: {state['fall_max_angle']:.1f}°", (10, 110), 
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 165, 255), 1)
+        
+        # Reset if recovery detected - person stands back up or moves upward quickly
+        if len(hip_y_history) > 5 and (hip_y_history[-1] < hip_y_history[-5] - 0.05):
+            state['fall_suspected'] = False
+            state['fall_detection_path'] = None
+            cv2.putText(annotated, "Recovery detected", (10, 130), 
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+            
+        if fall_confirmed:
+            alerts.append("FALL ALERT!")
+            cv2.putText(annotated, "FALL ALERT!", (50, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 0, 255), 3)
+            cv2.putText(annotated, f"Detection: {state['fall_detection_path']}", (50, 80), 
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+            cv2.putText(annotated, f"MaxAngle: {state['fall_max_angle']:.1f}°", (50, 110), 
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+            
+            fall_alert_cooldown_until = now + 2.0
+            state['fall_suspected'] = False
+            state['fall_detection_path'] = None
+    
+    # Store updated state
     state['fall_alert_cooldown_until'] = fall_alert_cooldown_until
 
     # Help alert (double cross-hands)
