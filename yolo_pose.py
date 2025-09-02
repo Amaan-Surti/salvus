@@ -32,6 +32,45 @@ KPT = {
 }
 
 
+def _iou_xyxy(a: np.ndarray, b: np.ndarray) -> float:
+    """IoU between two boxes [x1,y1,x2,y2] in pixels."""
+    xA = max(a[0], b[0])
+    yA = max(a[1], b[1])
+    xB = min(a[2], b[2])
+    yB = min(a[3], b[3])
+    inter_w = max(0.0, xB - xA)
+    inter_h = max(0.0, yB - yA)
+    inter = inter_w * inter_h
+    if inter <= 0:
+        return 0.0
+    area_a = max(0.0, (a[2] - a[0])) * max(0.0, (a[3] - a[1]))
+    area_b = max(0.0, (b[2] - b[0])) * max(0.0, (b[3] - b[1]))
+    union = area_a + area_b - inter
+    return float(inter / union) if union > 0 else 0.0
+
+
+def _pairwise_nearest(prev_centers: List[Tuple[float, float]],
+                      curr_centers: List[Tuple[float, float]]) -> Dict[int, int]:
+    """Greedy nearest-neighbor matching from prev->curr by Euclidean distance."""
+    mapping: Dict[int, int] = {}
+    if not prev_centers or not curr_centers:
+        return mapping
+    used_curr = set()
+    for i, (px, py) in enumerate(prev_centers):
+        # find nearest current center
+        best_j, best_d2 = -1, 1e18
+        for j, (cx, cy) in enumerate(curr_centers):
+            if j in used_curr:
+                continue
+            d2 = (px - cx) ** 2 + (py - cy) ** 2
+            if d2 < best_d2:
+                best_d2, best_j = d2, j
+        if best_j >= 0:
+            mapping[i] = best_j
+            used_curr.add(best_j)
+    return mapping
+
+
 def ensure_model(model_name: str = None, device: Optional[str] = None):
     global _model
     if not _ULTRALYTICS_AVAILABLE:
@@ -125,9 +164,120 @@ def process_frame_with_yolo(frame: np.ndarray,
     results = model.predict(source=frame, save=False, verbose=False, conf=conf_thres, iou=iou, imgsz=max(320, min(frame.shape[0], frame.shape[1])))
     res = results[0]
 
+    # Extract all person detections (boxes and centers)
+    person_idxs: List[int] = []
+    boxes_xyxy: List[np.ndarray] = []
+    centers_px: List[Tuple[float, float]] = []
+    if res.boxes is not None and len(res.boxes) > 0:
+        classes = res.boxes.cls.cpu().numpy().astype(int)
+        xyxy = res.boxes.xyxy.cpu().numpy()
+        h, w = frame.shape[:2]
+        for idx, c in enumerate(classes):
+            if c == 0:  # person class
+                person_idxs.append(idx)
+                box = xyxy[idx]
+                boxes_xyxy.append(box)
+                cx = float((box[0] + box[2]) / 2.0)
+                cy = float((box[1] + box[3]) / 2.0)
+                centers_px.append((cx, cy))
+
     # Choose best person
     best_idx = _best_person_result(res)
     annotated = res.plot()  # draw skeletons/boxes
+
+    # -----------------------------
+    # Fight detection (non-breaking heuristic)
+    # Conditions (per frame):
+    # - At least two persons detected.
+    # - Close proximity: IoU > small threshold OR center distance < 0.25 * frame width
+    # - Elevated motion: center displacement vs previous frame or wrist displacement > thresholds
+    # Accumulate streak over consecutive frames; trigger after sustain with cooldown.
+    # -----------------------------
+    try:
+        h, w = annotated.shape[:2]
+        fight_prev_centers: List[Tuple[float, float]] = state.get('fight_prev_centers')
+        fight_prev_wrists: List[Tuple[float, float]] = state.get('fight_prev_wrists')
+        fight_streak: int = state.get('fight_streak', 0)
+        fight_cooldown_until: float = state.get('fight_alert_cooldown_until', 0.0)
+
+        engaged_pairs: List[Tuple[int, int]] = []
+        high_motion = False
+
+        if len(person_idxs) >= 2:
+            # Proximity check
+            for i in range(len(person_idxs)):
+                for j in range(i + 1, len(person_idxs)):
+                    iou_pair = _iou_xyxy(boxes_xyxy[i], boxes_xyxy[j])
+                    dx = centers_px[i][0] - centers_px[j][0]
+                    dy = centers_px[i][1] - centers_px[j][1]
+                    center_dist = (dx * dx + dy * dy) ** 0.5
+                    if iou_pair > 0.05 or center_dist < 0.25 * w:
+                        engaged_pairs.append((i, j))
+
+            # Motion check (center and wrist movement if available)
+            # Associate previous to current by nearest center
+            center_motion_px = 0.0
+            if fight_prev_centers:
+                mapping = _pairwise_nearest(fight_prev_centers, centers_px)
+                for prev_i, cur_j in mapping.items():
+                    pcx, pcy = fight_prev_centers[prev_i]
+                    ccx, ccy = centers_px[cur_j]
+                    center_motion_px += ((pcx - ccx) ** 2 + (pcy - ccy) ** 2) ** 0.5
+                if mapping:
+                    center_motion_px /= max(1, len(mapping))
+
+            wrist_motion_px = 0.0
+            try:
+                kpts = res.keypoints
+                if kpts is not None and kpts.xyn is not None:
+                    xyn = kpts.xyn.cpu().numpy()  # (n,17,2)
+                    wrists_curr = []
+                    for pi in person_idxs:
+                        # wrists indices (COCO: 9 left, 10 right)
+                        lw = xyn[pi, KPT['l_wr']]
+                        rw = xyn[pi, KPT['r_wr']]
+                        # convert to pixels
+                        wrists_curr.append((lw[0] * w, lw[1] * h))
+                        wrists_curr.append((rw[0] * w, rw[1] * h))
+                    if fight_prev_wrists and len(fight_prev_wrists) == len(wrists_curr):
+                        # simple pairwise match by index order
+                        diffs = [((a[0]-b[0])**2 + (a[1]-b[1])**2) ** 0.5 for a, b in zip(fight_prev_wrists, wrists_curr)]
+                        if diffs:
+                            wrist_motion_px = float(sum(diffs) / len(diffs))
+                    state['fight_prev_wrists'] = wrists_curr
+            except Exception:
+                pass
+
+            # thresholds tuned for ~640px width
+            center_motion_thresh = max(12.0, 0.02 * w)
+            wrist_motion_thresh = max(18.0, 0.03 * w)
+            high_motion = (center_motion_px > center_motion_thresh) or (wrist_motion_px > wrist_motion_thresh)
+
+            # Update streak and trigger
+            if engaged_pairs and high_motion:
+                fight_streak += 1
+            else:
+                fight_streak = 0
+
+            now_t = time.time()
+            if fight_streak >= 4 and now_t >= fight_cooldown_until:
+                # Draw labels for engaged pairs
+                for (i, j) in engaged_pairs:
+                    for idx in (i, j):
+                        x1, y1, x2, y2 = boxes_xyxy[idx].astype(int)
+                        cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 0, 255), 2)
+                        cv2.putText(annotated, 'FIGHT', (x1, max(20, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+                alerts.append('FIGHT ALERT!')
+                fight_cooldown_until = now_t + 3.0
+                fight_streak = 0
+
+        # Save state
+        state['fight_prev_centers'] = centers_px
+        state['fight_streak'] = fight_streak
+        state['fight_alert_cooldown_until'] = fight_cooldown_until
+    except Exception:
+        # Keep fight detection best-effort and never break main pipeline
+        pass
 
     if best_idx is None:
         # No person detected; reset some transient trackers
