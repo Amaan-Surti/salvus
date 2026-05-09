@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Smart Campus Safety Monitoring</title>
+    <script src="https://cdn.socket.io/4.5.4/socket.io.min.js"></script>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+        }
+
+        .container {
+            width: 100%;
+            max-width: 1200px;
+        }
+
+        .header {
+            text-align: center;
+            color: white;
+            margin-bottom: 30px;
+        }
+
+        .header h1 {
+            font-size: 2.5em;
+            margin-bottom: 10px;
+            text-shadow: 2px 2px 4px rgba(0,0,0,0.3);
+        }
+
+        .header p {
+            font-size: 1.1em;
+            opacity: 0.9;
+        }
+
+        .monitoring-grid {
+            display: grid;
+            grid-template-columns: 1fr;
+            gap: 20px;
+            margin-bottom: 20px;
+        }
+
+        .camera-feed {
+            background: white;
+            border-radius: 12px;
+            overflow: hidden;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.2);
+            transition: transform 0.3s ease;
+        }
+
+        .camera-feed:hover {
+            transform: translateY(-5px);
+        }
+
+        .camera-header {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            padding: 15px 20px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        .camera-id {
+            font-weight: bold;
+            font-size: 1.1em;
+        }
+
+        .status-indicator {
+            display: inline-block;
+            width: 12px;
+            height: 12px;
+            border-radius: 50%;
+            background-color: #4CAF50;
+            margin-right: 8px;
+            animation: pulse 2s infinite;
+        }
+
+        .status-indicator.disconnected {
+            background-color: #f44336;
+            animation: none;
+        }
+
+        @keyframes pulse {
+            0%, 100% {
+                opacity: 1;
+            }
+            50% {
+                opacity: 0.5;
+            }
+        }
+
+        .video-container {
+            position: relative;
+            width: 100%;
+            background: black;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            min-height: 480px;
+        }
+
+        .video-feed-image {
+            max-width: 100%;
+            max-height: 100%;
+            object-fit: contain;
+        }
+
+        .loading-spinner {
+            position: absolute;
+            width: 50px;
+            height: 50px;
+            border: 4px solid #f3f3f3;
+            border-top: 4px solid #667eea;
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+            display: none;
+        }
+
+        .loading-spinner.active {
+            display: block;
+        }
+
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+
+        .alerts-section {
+            background: white;
+            border-radius: 12px;
+            padding: 20px;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.2);
+        }
+
+        .alerts-title {
+            color: #333;
+            margin-bottom: 15px;
+            font-size: 1.3em;
+            display: flex;
+            align-items: center;
+        }
+
+        .alert-icon {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background-color: #f44336;
+            margin-right: 10px;
+            animation: blink 1s infinite;
+        }
+
+        @keyframes blink {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.3; }
+        }
+
+        .alert-item {
+            background: #fff3cd;
+            border-left: 4px solid #ffc107;
+            padding: 12px 15px;
+            margin-bottom: 10px;
+            border-radius: 4px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        .alert-item.danger {
+            background: #f8d7da;
+            border-left-color: #f44336;
+        }
+
+        .alert-item.success {
+            background: #d4edda;
+            border-left-color: #4CAF50;
+        }
+
+        .alert-time {
+            color: #666;
+            font-size: 0.9em;
+            margin-left: 15px;
+        }
+
+        .alerts-empty {
+            color: #999;
+            text-align: center;
+            padding: 20px;
+            font-style: italic;
+        }
+
+        @media (max-width: 768px) {
+            .header h1 {
+                font-size: 1.8em;
+            }
+
+            .camera-feed {
+                min-height: 300px;
+            }
+
+            .video-container {
+                min-height: 300px;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>🎥 Smart Campus Safety Monitoring</h1>
+            <p>Real-time Detection System</p>
+        </div>
+
+        <div class="monitoring-grid">
+            <div class="camera-feed">
+                <div class="camera-header">
+                    <span class="camera-id">
+                        <span class="status-indicator" id="statusIndicator"></span>
+                        Camera Feed 1
+                    </span>
+                    <span id="connectionStatus">Connecting...</span>
+                </div>
+                <div class="video-container">
+                    <div class="loading-spinner active" id="loadingSpinner"></div>
+                    <img id="videoFeed" class="video-feed-image" src="" alt="Video Feed" style="display: none;">
+                </div>
+            </div>
+        </div>
+
+        <div class="alerts-section">
+            <h2 class="alerts-title">
+                <span class="alert-icon" id="alertIcon" style="display: none;"></span>
+                Recent Alerts
+            </h2>
+            <div id="alertsList">
+                <div class="alerts-empty">No alerts yet. System monitoring...</div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const socket = io();
+        const videoFeed = document.getElementById('videoFeed');
+        const loadingSpinner = document.getElementById('loadingSpinner');
+        const statusIndicator = document.getElementById('statusIndicator');
+        const connectionStatus = document.getElementById('connectionStatus');
+        const alertsList = document.getElementById('alertsList');
+        const alertIcon = document.getElementById('alertIcon');
+        let recentAlerts = [];
+
+        socket.on('connect', () => {
+            console.log('Connected to server');
+            connectionStatus.textContent = 'Connected';
+            statusIndicator.classList.remove('disconnected');
+            socket.emit('client_ready');
+        });
+
+        socket.on('disconnect', () => {
+            console.log('Disconnected from server');
+            connectionStatus.textContent = 'Disconnected';
+            statusIndicator.classList.add('disconnected');
+            videoFeed.style.display = 'none';
+            loadingSpinner.classList.add('active');
+        });
+
+        socket.on('server_ready', (data) => {
+            console.log('Server ready:', data);
+        });
+
+        socket.on('video_feed', (data) => {
+            if (data.frame) {
+                // Show the image
+                videoFeed.src = 'data:image/jpeg;base64,' + data.frame;
+                videoFeed.style.display = 'block';
+                loadingSpinner.classList.remove('active');
+            }
+        });
+
+        socket.on('alert', (data) => {
+            console.log('Alert received:', data);
+            
+            const alertTypes = {
+                'fall_detected': { label: 'Fall Detected', class: 'danger' },
+                'aggression_detected': { label: 'Aggression Detected', class: 'danger' },
+                'asl_help_detected': { label: 'Help Signal Detected', class: 'success' }
+            };
+
+            const alertInfo = alertTypes[data.alert_type] || { label: data.alert_type, class: 'warning' };
+            
+            // Create alert item
+            const alertItem = document.createElement('div');
+            alertItem.className = `alert-item ${alertInfo.class}`;
+            
+            const time = new Date(data.timestamp * 1000).toLocaleTimeString();
+            alertItem.innerHTML = `
+                <span>${alertInfo.label} - Camera ${data.camera_id}</span>
+                <span class="alert-time">${time}</span>
+            `;
+
+            // Clear empty message if exists
+            const emptyMsg = alertsList.querySelector('.alerts-empty');
+            if (emptyMsg) emptyMsg.remove();
+
+            // Add new alert
+            alertsList.insertBefore(alertItem, alertsList.firstChild);
+
+            // Show alert icon
+            alertIcon.style.display = 'block';
+
+            // Keep only last 10 alerts
+            while (alertsList.children.length > 10) {
+                alertsList.removeChild(alertsList.lastChild);
+            }
+        });
+
+        // Attempt to reconnect if disconnected
+        socket.on('connect_error', (error) => {
+            console.log('Connection error:', error);
+        });
+    </script>
+</body>
+</html>

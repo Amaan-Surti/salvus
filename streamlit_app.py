@@ -10,9 +10,20 @@ import json
 from datetime import datetime
 from PIL import Image
 from typing import Dict
+from ultralytics import YOLO
 
 # YOLOv8-Pose integration
 from yolo_pose import process_frame_with_yolo
+
+ENGINE_MEDIAPIPE = "MediaPipe Pose"
+ENGINE_YOLO_POSE = "YOLOv8-Pose (Ultralytics)"
+ENGINE_YOLO_WEAPON = "YOLO Weapon (best.pt)"
+ENGINE_YOLO_FIRE = "YOLO Fire (fire.pt)"
+
+OBJECT_MODEL_PATHS = {
+    ENGINE_YOLO_WEAPON: os.path.join("models", "best.pt"),
+    ENGINE_YOLO_FIRE: os.path.join("models", "fire.pt"),
+}
 
 # Audio monitoring integration
 try:
@@ -27,6 +38,12 @@ mp_pose = mp.solutions.pose
 pose = mp_pose.Pose(
     model_complexity=0,
     smooth_landmarks=True,
+    min_detection_confidence=0.5,
+    min_tracking_confidence=0.5,
+)
+
+mp_hands = mp.solutions.hands
+hands = mp_hands.Hands(
     min_detection_confidence=0.5,
     min_tracking_confidence=0.5,
 )
@@ -69,6 +86,29 @@ def is_danger_gesture(landmarks):
     except (IndexError, AttributeError):
         return False
 
+
+def detect_asl_help(hand_landmarks):
+    """Detect ASL help-like hand configuration from backend/app.py logic."""
+    for hand_landmark in hand_landmarks:
+        thumb_tip = hand_landmark.landmark[mp_hands.HandLandmark.THUMB_TIP]
+        thumb_ip = hand_landmark.landmark[mp_hands.HandLandmark.THUMB_IP]
+        index_finger_tip = hand_landmark.landmark[mp_hands.HandLandmark.INDEX_FINGER_TIP]
+        index_finger_pip = hand_landmark.landmark[mp_hands.HandLandmark.INDEX_FINGER_PIP]
+        middle_finger_tip = hand_landmark.landmark[mp_hands.HandLandmark.MIDDLE_FINGER_TIP]
+        middle_finger_pip = hand_landmark.landmark[mp_hands.HandLandmark.MIDDLE_FINGER_PIP]
+        ring_finger_tip = hand_landmark.landmark[mp_hands.HandLandmark.RING_FINGER_TIP]
+        ring_finger_pip = hand_landmark.landmark[mp_hands.HandLandmark.RING_FINGER_PIP]
+        pinky_tip = hand_landmark.landmark[mp_hands.HandLandmark.PINKY_TIP]
+        pinky_pip = hand_landmark.landmark[mp_hands.HandLandmark.PINKY_PIP]
+
+        if (thumb_tip.y < thumb_ip.y and
+            index_finger_tip.y > index_finger_pip.y and
+            middle_finger_tip.y > middle_finger_pip.y and
+            ring_finger_tip.y > ring_finger_pip.y and
+            pinky_tip.y > pinky_pip.y):
+            return True
+    return False
+
 # State variables for help alert (double cross-hands within 5 seconds)
 gesture_detected_once = False
 first_gesture_timestamp = None
@@ -97,9 +137,10 @@ def process_frame(image):
     image_bgr = image.copy()
     h, w = image_bgr.shape[:2]
 
-    # Pose processing
+    # Pose + hands processing
     image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
     pose_results = pose.process(image_rgb)
+    hand_results = hands.process(image_rgb)
 
     alerts = []
     now = time.time()
@@ -215,6 +256,14 @@ def process_frame(image):
             indicator_color = (0, 0, 255)
         cv2.circle(image_bgr, (w - 30, 30), 15, indicator_color, -1)
 
+    # Match backend behavior: hand landmarks + ASL help pattern detection
+    if hand_results.multi_hand_landmarks:
+        for hand_landmarks in hand_results.multi_hand_landmarks:
+            mp_drawing.draw_landmarks(image_bgr, hand_landmarks, mp_hands.HAND_CONNECTIONS)
+        if detect_asl_help(hand_results.multi_hand_landmarks):
+            alerts.append("ASL HELP ALERT!")
+            cv2.putText(image_bgr, "HELP SIGNAL DETECTED", (50, 150), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
+
     # timestamp overlay
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     cv2.putText(image_bgr, ts, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
@@ -238,6 +287,40 @@ def load_config():
             }
         }
 
+@st.cache_resource
+def load_object_detection_model(model_path: str):
+    """Load a YOLO model once and reuse across reruns."""
+    return YOLO(model_path)
+
+def process_frame_with_object_yolo(frame, model, engine_name, conf_thres, iou):
+    """Run object detection and return an annotated frame plus alert messages."""
+    results = model(frame, conf=conf_thres, iou=iou, verbose=False)
+    annotated_frame = results[0].plot()
+    alerts = []
+
+    boxes = results[0].boxes
+    if boxes is None or len(boxes) == 0:
+        return annotated_frame, alerts
+
+    names = model.names
+    seen = set()
+    alert_prefix = "WEAPON ALERT" if engine_name == ENGINE_YOLO_WEAPON else "FIRE ALERT"
+
+    for box in boxes:
+        cls_id = int(box.cls[0])
+        conf = float(box.conf[0])
+        if isinstance(names, dict):
+            class_name = names.get(cls_id, str(cls_id))
+        else:
+            class_name = names[cls_id] if cls_id < len(names) else str(cls_id)
+
+        msg = f"{alert_prefix}: {class_name} ({conf:.2f})"
+        if msg not in seen:
+            seen.add(msg)
+            alerts.append(msg)
+
+    return annotated_frame, alerts
+
 def main():
     global gesture_detected_once, first_gesture_timestamp, last_gesture_state
     global prev_hip_y, prev_time, horizontal_start_time, falling_suspected_time, fall_alert_cooldown_until
@@ -254,8 +337,40 @@ def main():
     # Choose detection engine and input source
     engine = st.sidebar.selectbox(
         "Detection engine:",
-        ["MediaPipe Pose", "YOLOv8-Pose (Ultralytics)"]
+        [ENGINE_MEDIAPIPE, ENGINE_YOLO_POSE, ENGINE_YOLO_WEAPON, ENGINE_YOLO_FIRE]
     )
+
+    yolo_conf = 0.5
+    yolo_iou = 0.55
+    if engine != ENGINE_MEDIAPIPE:
+        with st.sidebar.expander("YOLO Detection Settings", expanded=True):
+            yolo_conf = st.slider(
+                "YOLO Confidence",
+                min_value=0.1,
+                max_value=0.95,
+                value=0.5,
+                step=0.05,
+                help="Higher values reduce false positives."
+            )
+            yolo_iou = st.slider(
+                "YOLO IoU",
+                min_value=0.1,
+                max_value=0.9,
+                value=0.55,
+                step=0.05,
+                help="Slightly higher IoU helps avoid duplicate/noisy detections."
+            )
+
+    selected_object_model = None
+    if engine in OBJECT_MODEL_PATHS:
+        model_path = OBJECT_MODEL_PATHS[engine]
+        if not os.path.exists(model_path):
+            st.sidebar.error(f"Model not found: {model_path}")
+        else:
+            try:
+                selected_object_model = load_object_detection_model(model_path)
+            except Exception as e:
+                st.sidebar.error(f"Failed to load {os.path.basename(model_path)}: {e}")
     
     # Audio monitoring options
     audio_enabled = st.sidebar.checkbox(
@@ -330,6 +445,7 @@ def main():
                 alert_placeholder = st.empty()
                 status_placeholder = st.empty()
                 all_alerts = []
+                runtime_log = []
             
             # Initialize monitoring systems
             yolo_state: Dict = {}
@@ -346,10 +462,10 @@ def main():
                         enable_video=False  # We'll handle video processing separately
                     )
                     # Start audio monitoring with error handling
-                    if integrated_monitor.start():
+                    if integrated_monitor.start() and integrated_monitor.audio_monitor is not None:
                         st.sidebar.success("🎤 Audio monitoring active")
                     else:
-                        st.sidebar.warning("⚠️ Audio monitoring initialization failed. Check your microphone connection.")
+                        st.sidebar.warning("⚠️ Audio monitoring unavailable. Install pvporcupine and pyaudio, then verify microphone access.")
                 except Exception as e:
                     st.sidebar.error(f"⚠️ Error starting audio monitor: {str(e)}")
                     integrated_monitor = None
@@ -360,6 +476,7 @@ def main():
             frame_idx = 0
             target_width = 640
             while cap.isOpened():
+                frame_start = time.perf_counter()
                 ret, frame = cap.read()
                 if not ret:
                     # Loop the video for continuous testing
@@ -382,15 +499,28 @@ def main():
                     frame = cv2.resize(frame, (int(frame.shape[1]*scale), int(frame.shape[0]*scale)))
 
                 # Process with appropriate engine
-                if engine == "YOLOv8-Pose (Ultralytics)":
+                if engine == ENGINE_YOLO_POSE:
                     processed_frame, alerts, yolo_state = process_frame_with_yolo(
-                        frame, yolo_state, source_mode, video_fps
+                        frame,
+                        yolo_state,
+                        source_mode,
+                        video_fps,
+                        conf_thres=yolo_conf,
+                        iou=yolo_iou,
+                    )
+                elif engine in OBJECT_MODEL_PATHS and selected_object_model is not None:
+                    processed_frame, alerts = process_frame_with_object_yolo(
+                        frame,
+                        selected_object_model,
+                        engine,
+                        yolo_conf,
+                        yolo_iou,
                     )
                 else:
                     processed_frame, alerts = process_frame(frame)
                 
                 # Get audio alerts if integrated monitor is running
-                if integrated_monitor and integrated_monitor.running:
+                if integrated_monitor and integrated_monitor.running and integrated_monitor.audio_monitor:
                     audio_alerts = integrated_monitor.audio_monitor.get_alerts()
                     if audio_alerts:
                         alerts.extend([f"AUDIO ALERT! '{alert}'" for alert in audio_alerts])
@@ -402,14 +532,25 @@ def main():
                 # Throttle UI updates
                 if frame_idx % display_every_n == 0:
                     stframe.image(processed_frame_rgb, channels="RGB", use_column_width=True)
+
+                # Runtime log (terminal-style) in Streamlit UI
+                loop_dt = max(1e-6, time.perf_counter() - frame_start)
+                runtime_log.append(f"FPS: {1.0 / loop_dt:.1f}")
+                if len(runtime_log) > 100:
+                    runtime_log = runtime_log[-100:]
                 
                 # Update alerts
                 if alerts:
                     for alert in alerts:
-                        if alert not in all_alerts:  # Avoid duplicates
-                            all_alerts.append(alert)
+                        stamped_alert = f"[{datetime.now().strftime('%H:%M:%S')}] {alert}"
+                        all_alerts.append(stamped_alert)
+                        runtime_log.append(stamped_alert)
+                    if len(runtime_log) > 100:
+                        runtime_log = runtime_log[-100:]
                     alert_text = "\n".join([f"⚠️ {alert}" for alert in all_alerts[-5:]])
                     alert_placeholder.warning(alert_text)
+
+                status_placeholder.code("\n".join(runtime_log[-18:]), language="text")
                 frame_idx += 1
             
             # Clean up resources
@@ -456,10 +597,10 @@ def main():
                         enable_video=False  # We'll handle video separately
                     )
                     # Start with exception handling
-                    if integrated_monitor.start():
+                    if integrated_monitor.start() and integrated_monitor.audio_monitor is not None:
                         st.sidebar.success("🎤 Audio monitoring active")
                     else:
-                        st.sidebar.warning("⚠️ Audio monitoring initialization failed. Check your microphone connection.")
+                        st.sidebar.warning("⚠️ Audio monitoring unavailable. Install pvporcupine and pyaudio, then verify microphone access.")
                 except Exception as e:
                     st.sidebar.error(f"⚠️ Error starting audio monitor: {str(e)}")
                     integrated_monitor = None
@@ -474,7 +615,9 @@ def main():
             with col2:
                 st.subheader("🚨 Live Alerts")
                 alert_placeholder = st.empty()
+                status_placeholder = st.empty()
                 all_alerts = []
+                runtime_log = []
             
             # Add stop button
             stop_button = st.button("Stop Webcam")
@@ -483,6 +626,7 @@ def main():
             display_every_n = 1
             target_width = 640
             while cap.isOpened() and not stop_button:
+                frame_start = time.perf_counter()
                 ret, frame = cap.read()
                 if not ret:
                     st.error("Failed to access webcam")
@@ -496,15 +640,28 @@ def main():
                     frame = cv2.resize(frame, (int(frame.shape[1]*scale), int(frame.shape[0]*scale)))
                 
                 # Process with appropriate engine
-                if engine == "YOLOv8-Pose (Ultralytics)":
+                if engine == ENGINE_YOLO_POSE:
                     processed_frame, alerts, yolo_state = process_frame_with_yolo(
-                        frame, yolo_state, source_mode, video_fps
+                        frame,
+                        yolo_state,
+                        source_mode,
+                        video_fps,
+                        conf_thres=yolo_conf,
+                        iou=yolo_iou,
+                    )
+                elif engine in OBJECT_MODEL_PATHS and selected_object_model is not None:
+                    processed_frame, alerts = process_frame_with_object_yolo(
+                        frame,
+                        selected_object_model,
+                        engine,
+                        yolo_conf,
+                        yolo_iou,
                     )
                 else:
                     processed_frame, alerts = process_frame(frame)
                     
                 # Get audio alerts if integrated monitor is running
-                if integrated_monitor and integrated_monitor.running:
+                if integrated_monitor and integrated_monitor.running and integrated_monitor.audio_monitor:
                     audio_alerts = integrated_monitor.audio_monitor.get_alerts()
                     if audio_alerts:
                         # Add audio alerts and display them on frame
@@ -520,12 +677,24 @@ def main():
                 # Display frame
                 if frame_count % display_every_n == 0:
                     stframe.image(processed_frame_rgb, channels="RGB", use_column_width=True)
+
+                # Runtime log (terminal-style) in Streamlit UI
+                loop_dt = max(1e-6, time.perf_counter() - frame_start)
+                runtime_log.append(f"FPS: {1.0 / loop_dt:.1f}")
+                if len(runtime_log) > 100:
+                    runtime_log = runtime_log[-100:]
                 
                 # Update alerts
                 if alerts:
-                    all_alerts.extend(alerts)
+                    stamped_alerts = [f"[{datetime.now().strftime('%H:%M:%S')}] {a}" for a in alerts]
+                    all_alerts.extend(stamped_alerts)
+                    runtime_log.extend(stamped_alerts)
+                    if len(runtime_log) > 100:
+                        runtime_log = runtime_log[-100:]
                     alert_text = "\n".join([f"⚠ {alert}" for alert in all_alerts[-5:]])
                     alert_placeholder.text(alert_text)
+
+                status_placeholder.code("\n".join(runtime_log[-18:]), language="text")
                 
                 frame_count += 1
                 
@@ -566,10 +735,23 @@ def main():
             
             with col2:
                 st.subheader("Processed Image")
-                if engine == "YOLOv8-Pose (Ultralytics)":
+                if engine == ENGINE_YOLO_POSE:
                     # Single image: treat as video with fps=25 for consistent timing logic
                     processed_frame, alerts, _ = process_frame_with_yolo(
-                        image_bgr, {}, "video", 25.0
+                        image_bgr,
+                        {},
+                        "video",
+                        25.0,
+                        conf_thres=yolo_conf,
+                        iou=yolo_iou,
+                    )
+                elif engine in OBJECT_MODEL_PATHS and selected_object_model is not None:
+                    processed_frame, alerts = process_frame_with_object_yolo(
+                        image_bgr,
+                        selected_object_model,
+                        engine,
+                        yolo_conf,
+                        yolo_iou,
                     )
                 else:
                     processed_frame, alerts = process_frame(image_bgr)
@@ -590,8 +772,12 @@ def main():
     st.sidebar.markdown("""
     - **Fall Detection**: Rapid descent + horizontal posture
     - **Help Alert (Cross-Hands x2)**: Cross arms above head twice within 5 seconds
+    - **ASL Help Signal**: Hand-pose help gesture detection (MediaPipe)
+    - **Fight Detection**: Multi-person proximity + motion heuristic (YOLOv8-Pose)
+    - **Weapon Detection**: Custom model from models/best.pt
+    - **Fire Detection**: Custom model from models/fire.pt
     - **Audio Keywords**: Detect spoken keywords like "help" or "emergency"
-    - **Engine**: Choose MediaPipe Pose or YOLOv8-Pose (Ultralytics)
+    - **Engine**: Choose MediaPipe Pose, YOLOv8-Pose, YOLO Weapon, or YOLO Fire
     """)
     
     st.sidebar.markdown("---")

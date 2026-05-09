@@ -2,6 +2,9 @@ import time
 from typing import Dict, Tuple, List, Optional
 import math
 import collections
+import argparse
+import sys
+import warnings
 
 import cv2
 import numpy as np
@@ -9,9 +12,17 @@ import numpy as np
 try:
     from ultralytics import YOLO
     _ULTRALYTICS_AVAILABLE = True
-except Exception:
+    _ULTRALYTICS_IMPORT_ERROR = ""
+except Exception as e:
     YOLO = None
     _ULTRALYTICS_AVAILABLE = False
+    _ULTRALYTICS_IMPORT_ERROR = f"{type(e).__name__}: {e}"
+
+warnings.filterwarnings(
+    "ignore",
+    message=r"You are using `torch\.load` with `weights_only=False`",
+    category=FutureWarning,
+)
 
 # Lazy-initialized model
 _model = None
@@ -72,16 +83,29 @@ def _pairwise_nearest(prev_centers: List[Tuple[float, float]],
 
 
 def ensure_model(model_name: str = None, device: Optional[str] = None):
-    global _model
+    global _model, _ULTRALYTICS_IMPORT_ERROR
     if not _ULTRALYTICS_AVAILABLE:
         return None
     if _model is None:
         name = model_name or _model_name_default
-        _model = YOLO(name)
-        if device is not None:
-            # set device only if provided; ultralytics auto-selects
-            _model.to(device)
+        try:
+            _model = YOLO(name)
+            if device is not None:
+                # set device only if provided; ultralytics auto-selects
+                _model.to(device)
+        except Exception as e:
+            _ULTRALYTICS_IMPORT_ERROR = f"{type(e).__name__}: {e}"
+            _model = None
+            return None
     return _model
+
+
+def _resolve_imgsz(frame_shape, requested_imgsz: int, stride: int = 32) -> int:
+    """Return a stride-aligned inference size to avoid per-frame Ultralytics warnings."""
+    h, w = frame_shape[:2]
+    base = min(int(requested_imgsz), min(h, w))
+    base = max(stride, base)
+    return max(stride, (base // stride) * stride)
 
 
 def _best_person_result(result) -> Optional[int]:
@@ -147,7 +171,8 @@ def process_frame_with_yolo(frame: np.ndarray,
                             model_name: str = None,
                             device: Optional[str] = None,
                             conf_thres: float = 0.35,
-                            iou: float = 0.5) -> Tuple[np.ndarray, List[str], Dict]:
+                            iou: float = 0.5,
+                            infer_imgsz: int = 640) -> Tuple[np.ndarray, List[str], Dict]:
     """Run YOLOv8-Pose on frame and apply fall + help detection.
     Returns (annotated_frame, alerts, updated_state)
     """
@@ -157,11 +182,18 @@ def process_frame_with_yolo(frame: np.ndarray,
     if model is None:
         # Draw message on frame
         out = frame.copy()
-        cv2.putText(out, "Ultralytics not installed. pip install ultralytics", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,0,255), 2)
+        cv2.putText(out, "YOLO unavailable: import/init failed", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,0,255), 2)
+        cv2.putText(out, f"Python: {sys.executable}", (10, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0,0,255), 1)
+        if _ULTRALYTICS_IMPORT_ERROR:
+            err_short = _ULTRALYTICS_IMPORT_ERROR.replace("\n", " ")
+            if len(err_short) > 110:
+                err_short = err_short[:107] + "..."
+            cv2.putText(out, err_short, (10, 78), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0,0,255), 1)
         return out, alerts, state
 
-    # Run inference
-    results = model.predict(source=frame, save=False, verbose=False, conf=conf_thres, iou=iou, imgsz=max(320, min(frame.shape[0], frame.shape[1])))
+    # Run inference with a stride-aligned size to prevent noisy resize warnings.
+    imgsz = _resolve_imgsz(frame.shape, infer_imgsz, stride=32)
+    results = model.predict(source=frame, save=False, verbose=False, conf=conf_thres, iou=iou, imgsz=imgsz)
     res = results[0]
 
     # Extract all person detections (boxes and centers)
@@ -211,7 +243,8 @@ def process_frame_with_yolo(frame: np.ndarray,
                     dx = centers_px[i][0] - centers_px[j][0]
                     dy = centers_px[i][1] - centers_px[j][1]
                     center_dist = (dx * dx + dy * dy) ** 0.5
-                    if iou_pair > 0.05 or center_dist < 0.25 * w:
+                    # Stricter proximity criteria to reduce false positives.
+                    if iou_pair > 0.10 or center_dist < 0.20 * w:
                         engaged_pairs.append((i, j))
 
             # Motion check (center and wrist movement if available)
@@ -249,9 +282,13 @@ def process_frame_with_yolo(frame: np.ndarray,
                 pass
 
             # thresholds tuned for ~640px width
-            center_motion_thresh = max(12.0, 0.02 * w)
-            wrist_motion_thresh = max(18.0, 0.03 * w)
-            high_motion = (center_motion_px > center_motion_thresh) or (wrist_motion_px > wrist_motion_thresh)
+            center_motion_thresh = max(16.0, 0.025 * w)
+            wrist_motion_thresh = max(24.0, 0.04 * w)
+            if wrist_motion_px > 0.0:
+                high_motion = (center_motion_px > center_motion_thresh) and (wrist_motion_px > wrist_motion_thresh)
+            else:
+                # Fallback when wrist keypoints are unavailable.
+                high_motion = center_motion_px > (center_motion_thresh * 1.35)
 
             # Update streak and trigger
             if engaged_pairs and high_motion:
@@ -260,7 +297,7 @@ def process_frame_with_yolo(frame: np.ndarray,
                 fight_streak = 0
 
             now_t = time.time()
-            if fight_streak >= 4 and now_t >= fight_cooldown_until:
+            if fight_streak >= 6 and now_t >= fight_cooldown_until:
                 # Draw labels for engaged pairs
                 for (i, j) in engaged_pairs:
                     for idx in (i, j):
@@ -268,7 +305,7 @@ def process_frame_with_yolo(frame: np.ndarray,
                         cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 0, 255), 2)
                         cv2.putText(annotated, 'FIGHT', (x1, max(20, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
                 alerts.append('FIGHT ALERT!')
-                fight_cooldown_until = now_t + 3.0
+                fight_cooldown_until = now_t + 4.0
                 fight_streak = 0
 
         # Save state
@@ -510,3 +547,174 @@ def process_frame_with_yolo(frame: np.ndarray,
     cv2.putText(annotated, ts, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
 
     return annotated, alerts, state
+
+
+def _run_webcam_test(cam_index: int = 0,
+                     model_name: Optional[str] = None,
+                     device: Optional[str] = None,
+                     conf_thres: float = 0.35,
+                     iou: float = 0.5,
+                     infer_imgsz: int = 640) -> int:
+    """Run direct webcam testing loop and print alerts in terminal."""
+    cap = cv2.VideoCapture(cam_index)
+    if not cap.isOpened():
+        print(f"ERROR: Could not open webcam index {cam_index}")
+        return 1
+
+    state: Dict = {}
+    print("Starting webcam test. Press 'q' in the video window to quit.")
+    print(f"Model: {model_name or _model_name_default} | Conf: {conf_thres} | IoU: {iou}")
+
+    last_fps_time = time.time()
+    frames = 0
+
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                print("WARNING: Failed to read frame from webcam.")
+                break
+
+            annotated, alerts, state = process_frame_with_yolo(
+                frame=frame,
+                state=state,
+                source_mode='webcam',
+                video_fps=0.0,
+                model_name=model_name,
+                device=device,
+                conf_thres=conf_thres,
+                iou=iou,
+                infer_imgsz=infer_imgsz,
+            )
+
+            frames += 1
+            now = time.time()
+            if now - last_fps_time >= 1.0:
+                fps = frames / (now - last_fps_time)
+                print(f"FPS: {fps:.1f}")
+                frames = 0
+                last_fps_time = now
+
+            for alert in alerts:
+                print(f"[{time.strftime('%H:%M:%S')}] {alert}")
+
+            cv2.imshow("YOLO Pose Test (Webcam)", annotated)
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord('q'):
+                print("Exiting webcam test.")
+                break
+    except KeyboardInterrupt:
+        print("\nInterrupted by user (Ctrl+C). Exiting webcam test.")
+        return 130
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
+
+    return 0
+
+
+def _run_video_test(video_path: str,
+                    model_name: Optional[str] = None,
+                    device: Optional[str] = None,
+                    conf_thres: float = 0.35,
+                    iou: float = 0.5,
+                    infer_imgsz: int = 640) -> int:
+    """Run direct video-file testing loop and print alerts in terminal."""
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        print(f"ERROR: Could not open video file: {video_path}")
+        return 1
+
+    state: Dict = {}
+    print("Starting video test. Press 'q' in the video window to quit.")
+    print(f"Video: {video_path}")
+    print(f"Model: {model_name or _model_name_default} | Conf: {conf_thres} | IoU: {iou}")
+
+    video_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+    last_fps_time = time.time()
+    frames = 0
+
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                print("Reached end of video.")
+                break
+
+            annotated, alerts, state = process_frame_with_yolo(
+                frame=frame,
+                state=state,
+                source_mode='video',
+                video_fps=video_fps,
+                model_name=model_name,
+                device=device,
+                conf_thres=conf_thres,
+                iou=iou,
+                infer_imgsz=infer_imgsz,
+            )
+
+            frames += 1
+            now = time.time()
+            if now - last_fps_time >= 1.0:
+                fps = frames / (now - last_fps_time)
+                print(f"FPS: {fps:.1f}")
+                frames = 0
+                last_fps_time = now
+
+            for alert in alerts:
+                print(f"[{time.strftime('%H:%M:%S')}] {alert}")
+
+            cv2.imshow("YOLO Pose Test (Video)", annotated)
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord('q'):
+                print("Exiting video test.")
+                break
+    except KeyboardInterrupt:
+        print("\nInterrupted by user (Ctrl+C). Exiting video test.")
+        return 130
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
+
+    return 0
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Run direct YOLO pose test (webcam or video)")
+    parser.add_argument("--cam", type=int, default=0, help="Webcam index (default: 0)")
+    parser.add_argument("--video", type=str, default=None, help="Video file path")
+    parser.add_argument("--model", type=str, default=None, help="YOLO pose model file, e.g. yolov8n-pose.pt")
+    parser.add_argument("--device", type=str, default=None, help="Inference device, e.g. cpu or cuda:0")
+    parser.add_argument("--conf", type=float, default=0.35, help="Confidence threshold")
+    parser.add_argument("--iou", type=float, default=0.5, help="IoU threshold")
+    parser.add_argument("--imgsz", type=int, default=640, help="Inference image size (multiple of 32 recommended)")
+    args = parser.parse_args()
+
+    # Uncomment exactly one block below depending on your test source.
+
+    # Webcam test:
+    # raise SystemExit(
+    #     _run_webcam_test(
+    #         cam_index=args.cam,
+    #         model_name=args.model,
+    #         device=args.device,
+    #         conf_thres=args.conf,
+    #         iou=args.iou,
+    #         infer_imgsz=args.imgsz,
+    #     )
+    # )
+
+    # Video-file test:
+    # 1) Put your video path below.
+    # 2) Keep this block uncommented to test video mode.
+    video_path = args.video or r"C:\Users\amaan\Videos\Screen Recordings\Screen Recording 2026-03-18 013548.mp4"
+    raise SystemExit(
+        _run_video_test(
+            video_path=video_path,
+            model_name=args.model,
+            device=args.device,
+            conf_thres=args.conf,
+            iou=args.iou,
+            infer_imgsz=args.imgsz,
+        )
+    )
