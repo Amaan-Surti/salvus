@@ -1,0 +1,81 @@
+# SALVUS — React UI Conversion Complete ✅
+
+## What Was Built
+
+Converted the Streamlit-based Salvus surveillance system to a **premium React (Vite) frontend** + **Flask/SocketIO backend** architecture.
+
+### Architecture
+
+```mermaid
+graph LR
+    A[React Frontend :3000] -->|REST API| B[Flask Backend :5000]
+    A -->|WebSocket| B
+    B -->|OpenCV| C[Cameras]
+    B -->|YOLO/MediaPipe| D[AI Models]
+```
+
+## Files Created
+
+| File | Description |
+|------|-------------|
+| [salvus_backend.py](file:///d:/NUV%20SEM%206/SmartMonitoring/SmartMonitoring/salvus_backend.py) | Flask + SocketIO API backend wrapping all detection engines |
+| [salvus-ui/src/App.jsx](file:///d:/NUV%20SEM%206/SmartMonitoring/SmartMonitoring/salvus-ui/src/App.jsx) | Main React app with all UI components |
+| [salvus-ui/src/App.css](file:///d:/NUV%20SEM%206/SmartMonitoring/SmartMonitoring/salvus-ui/src/App.css) | Premium dark theme component styles |
+| [salvus-ui/src/index.css](file:///d:/NUV%20SEM%206/SmartMonitoring/SmartMonitoring/salvus-ui/src/index.css) | Design system (variables, animations, resets) |
+| [salvus-ui/src/api.js](file:///d:/NUV%20SEM%206/SmartMonitoring/SmartMonitoring/salvus-ui/src/api.js) | API utility for REST + WebSocket communication |
+
+## Features Preserved ✅
+
+- ✅ **Fall Detection** — MediaPipe & YOLOv8-Pose
+- ✅ **Weapon Detection** — YOLO (best.pt)
+- ✅ **Fire Detection** — YOLO (fire.pt)
+- ✅ **Help Gesture** — Cross-hands-above-head (x2 in 5s)
+- ✅ **ASL Help Sign** — Hand pose detection
+- ✅ **Fight Detection** — Multi-person proximity heuristic
+- ✅ **All Models Mode** — Weapon + Fire + YOLOv8-Pose combined
+- ✅ **Image Upload** — Process static images
+- ✅ **Video Upload** — Frame-by-frame processing
+- ✅ **Webcam Streaming** — Real-time live feed
+
+## New Features Added 🆕
+
+- 🆕 **Multi-camera support** — Select and process multiple webcams simultaneously
+- 🆕 **Camera checklist** — Toggle cameras on/off from the sidebar
+- 🆕 **Drag-and-drop upload** — For images and videos
+- 🆕 **Real-time alerts panel** — With color-coded alert types and timestamps
+- 🆕 **Premium dark UI** — Glassmorphism, gradients, animations, scanline effects
+- 🆕 **SALVUS branding** — Green gradient logo in top-left
+
+## Verified Screenshots
+
+````carousel
+![Webcam mode with live detection and alerts](C:\Users\amaan\.gemini\antigravity\brain\15c8e37a-2d95-4bcc-b03e-a9292780c01f\salvus_monitoring_started_1778293028344.png)
+<!-- slide -->
+![Image upload mode](C:\Users\amaan\.gemini\antigravity\brain\15c8e37a-2d95-4bcc-b03e-a9292780c01f\image_analysis_state_1778293234207.png)
+<!-- slide -->
+![Video upload mode](C:\Users\amaan\.gemini\antigravity\brain\15c8e37a-2d95-4bcc-b03e-a9292780c01f\video_analysis_state_1778293244002.png)
+````
+
+## How to Run
+
+**Terminal 1 — Backend:**
+```bash
+cd "d:\NUV SEM 6\SmartMonitoring\SmartMonitoring"
+.\venv\Scripts\python.exe -u salvus_backend.py
+```
+
+**Terminal 2 — Frontend:**
+```bash
+cd "d:\NUV SEM 6\SmartMonitoring\SmartMonitoring\salvus-ui"
+npm run dev
+```
+
+Then open **http://localhost:3000** in your browser.
+
+> [!IMPORTANT]
+> Both servers must be running simultaneously. The Vite dev server proxies API and WebSocket requests to Flask on port 5000.
+
+
+Backend: .\venv\Scripts\python.exe -u salvus_backend.py
+Frontend: cd salvus-ui && npm run dev
+Open http://localhost:3000
