@@ -18,7 +18,7 @@ The distress gesture and the ASL sign let someone ask for help without speaking,
 ## How it works
 
 ```
-[React UI :5173] <── WebSocket ──> [Flask-SocketIO :5000] <──> OpenCV + YOLOv8 + MediaPipe
+[React UI :3000] <── WebSocket ──> [Flask-SocketIO :5000] <──> OpenCV + YOLOv8 + MediaPipe
                                             │
                                   one green thread per camera
 ```
@@ -46,9 +46,9 @@ A single-file Streamlit version is in `streamlit_app.py` (`streamlit run streaml
 | `salvus_backend.py` | Flask-SocketIO server, multi-camera threads, all detectors |
 | `salvus-ui/` | React (Vite) dashboard |
 | `streamlit_app.py` | Streamlit version of the dashboard |
-| `yolo_pose.py`, `v1.py`, `v2.py` | Pose-based fall and fight logic, earlier iterations |
-| `hand_gestures.py` | Distress-gesture and ASL help-sign recognition |
-| `weapon.py` | Weapon and fire detection |
+| `yolo_pose.py`, `v1.py`, `v2.py` | Pose-based fall, fight, cross-hands and ASL help logic (earlier iterations, merged into the backend) |
+| `hand_gestures.py` | MediaPipe hand-landmark gesture recognition with sequence checking |
+| `weapon.py` | Streamlit prototype of the YOLO weapon detector with spoken alerts |
 | `audio_monitor.py` | Experimental audio keyword monitor (see `AUDIO_README.md`) |
 
 ## Roadmap
