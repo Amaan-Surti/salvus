@@ -101,3 +101,11 @@ frontend/*
 ###########################
 *.local
 .python-version
+
+# local notes and outputs
+copilot-instructions.md
+*.md.resolved
+salvus_ppt_content.md
+runs/
+node_modules/
+frontend/
